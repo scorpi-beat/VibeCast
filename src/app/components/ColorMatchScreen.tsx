@@ -22,12 +22,11 @@ const GENRES = [
 export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScreenProps) {
   const [selectedGenres, setSelectedGenres] = useState<string[]>(['all']);
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
-  const [selectedColors, setSelectedColors] = useState<{ r: number; g: number; b: number }[]>([]);
+  const [selectedColor1, setSelectedColor1] = useState<{ r: number; g: number; b: number } | null>(null);
+  const [selectedColor2, setSelectedColor2] = useState<{ r: number; g: number; b: number } | null>(null);
   const [mode, setMode] = useState<'upload' | 'picker'>('picker');
   const [isEyedropper, setIsEyedropper] = useState(false);
   const [extractedPalette, setExtractedPalette] = useState<{ r: number; g: number; b: number }[] | null>(null);
-  const [hasShownMaxColorsWarning, setHasShownMaxColorsWarning] = useState(false);
-  const [pickerValue, setPickerValue] = useState('#000000');
   
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -137,7 +136,8 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
         
         if (sortedColors.length > 0) {
           setExtractedPalette(sortedColors);
-          setSelectedColors([sortedColors[0]]);
+          setSelectedColor1(sortedColors[0]);
+          setSelectedColor2(null);
         }
       };
     } catch (error) {
@@ -145,24 +145,29 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
     }
   };
 
-  const toggleColorSelection = (color: { r: number; g: number; b: number }) => {
-    const isSelected = selectedColors.some(
-      c => c.r === color.r && c.g === color.g && c.b === color.b
-    );
+  const isSameColor = (a: { r: number; g: number; b: number } | null, b: { r: number; g: number; b: number }) => {
+    if (!a) return false;
+    return a.r === b.r && a.g === b.g && a.b === b.b;
+  };
 
-    if (isSelected) {
-      // Remove color
-      setSelectedColors(selectedColors.filter(
-        c => !(c.r === color.r && c.g === color.g && c.b === color.b)
-      ));
-    } else {
-      // Add color (max 2)
-      if (selectedColors.length < 2) {
-        setSelectedColors([...selectedColors, color]);
-      } else {
-        alert('Maximum 2 colors allowed! Unselect a color first.');
-      }
+  const toggleColorSelection = (color: { r: number; g: number; b: number }) => {
+    if (isSameColor(selectedColor1, color)) {
+      setSelectedColor1(null);
+      return;
     }
+    if (isSameColor(selectedColor2, color)) {
+      setSelectedColor2(null);
+      return;
+    }
+    if (!selectedColor1) {
+      setSelectedColor1(color);
+      return;
+    }
+    if (!selectedColor2) {
+      setSelectedColor2(color);
+      return;
+    }
+    alert('Maximum 2 colors allowed! Unselect a color first.');
   };
 
   const handleUploadClick = () => {
@@ -227,54 +232,18 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
     toggleColorSelection(color);
   };
 
-  const handleColorPickerChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleColorPickerChange = (e: React.ChangeEvent<HTMLInputElement>, slot: 1 | 2) => {
     const hex = e.target.value;
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
     const b = parseInt(hex.slice(5, 7), 16);
     const newColor = { r, g, b };
-    setPickerValue(hex);
-
-    if (selectedColors.length === 0) {
-      setSelectedColors([newColor]);
-      setHasShownMaxColorsWarning(false);
-      return;
-    }
-
-    if (selectedColors.length === 1) {
-      const first = selectedColors[0];
-      setSelectedColors([first, newColor]);
-      setHasShownMaxColorsWarning(false);
-      return;
-    }
-
-    if (!hasShownMaxColorsWarning) {
-      alert(
-        'You already selected 2 colors.\n\nClick one of the selected color circles below to remove it, then pick a new color.'
-      );
-      setHasShownMaxColorsWarning(true);
-    }
+    if (slot === 1) setSelectedColor1(newColor);
+    else setSelectedColor2(newColor);
   };
 
-  useEffect(() => {
-    if (selectedColors.length < 2) {
-      setHasShownMaxColorsWarning(false);
-    }
-  }, [selectedColors.length]);
-  
-  useEffect(() => {
-    if (selectedColors.length === 0) {
-      setPickerValue('#000000');
-      return;
-    }
-    const last = selectedColors[selectedColors.length - 1];
-    setPickerValue(
-      `#${((1 << 24) + (last.r << 16) + (last.g << 8) + last.b)
-        .toString(16)
-        .slice(1)}`
-    );
-  }, [selectedColors]);
   const handleSearch = () => {
+    const selectedColors = [selectedColor1, selectedColor2].filter(Boolean) as { r: number; g: number; b: number }[];
     if (selectedColors.length > 0) {
       const effectiveGenre: string | string[] =
         selectedGenres.includes('all') && selectedGenres.length === 1
@@ -287,6 +256,8 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
   const colorToHex = (color: { r: number; g: number; b: number }) => {
     return `#${((1 << 24) + (color.r << 16) + (color.g << 8) + color.b).toString(16).slice(1)}`;
   };
+
+  const selectedColors = [selectedColor1, selectedColor2].filter(Boolean) as { r: number; g: number; b: number }[];
 
   return (
     <div className="size-full bg-black text-white flex flex-col px-6 py-12 relative overflow-y-auto">
@@ -430,41 +401,37 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
                 border: '1px solid rgba(255, 255, 255, 0.1)',
               }}
             >
-              <input
-                type="color"
-                onChange={handleColorPickerChange}
-                value={pickerValue}
-                onPointerDown={() => setPickerValue('#000000')}
-                onBlur={() => {
-                  if (selectedColors.length === 0) {
-                    setPickerValue('#000000');
-                  } else {
-                    const last = selectedColors[selectedColors.length - 1];
-                    setPickerValue(
-                      `#${((1 << 24) + (last.r << 16) + (last.g << 8) + last.b)
-                        .toString(16)
-                        .slice(1)}`
-                    );
-                  }
-                }}
-                disabled={selectedColors.length >= 2}
-                className="w-full h-32 rounded-xl cursor-pointer border-2 border-white/20"
-                style={{ background: 'transparent' }}
-                title={
-                  selectedColors.length >= 2
-                    ? 'Maximum 2 colors selected. Click circles below to remove.'
-                    : 'Click to add color (select again to remove)'
-                }
-              />
+              <div className="grid grid-cols-2 gap-3 w-full">
+                <div className="flex flex-col gap-2">
+                  <p className="text-xs text-gray-500">Color 1</p>
+                  <input
+                    type="color"
+                    onChange={(e) => handleColorPickerChange(e, 1)}
+                    value={selectedColor1 ? colorToHex(selectedColor1) : '#000000'}
+                    className="w-full h-24 rounded-xl cursor-pointer border-2 border-white/20"
+                    style={{ background: 'transparent' }}
+                  />
+                </div>
+                <div className="flex flex-col gap-2">
+                  <p className="text-xs text-gray-500">Color 2</p>
+                  <input
+                    type="color"
+                    onChange={(e) => handleColorPickerChange(e, 2)}
+                    value={selectedColor2 ? colorToHex(selectedColor2) : '#000000'}
+                    className="w-full h-24 rounded-xl cursor-pointer border-2 border-white/20"
+                    style={{ background: 'transparent' }}
+                  />
+                </div>
+              </div>
               
               {/* Selected Colors Display */}
-              {selectedColors.length > 0 ? (
+              {(selectedColor1 || selectedColor2) ? (
                 <div className="w-full">
                   <p className="text-xs text-gray-500 mb-3 text-center">
-                    Selected Colors ({selectedColors.length}/2) - Click to remove
+                    Selected Colors - Click to remove
                   </p>
                   <div className="flex justify-center gap-3 flex-wrap">
-                    {selectedColors.map((color, index) => (
+                    {[selectedColor1, selectedColor2].filter(Boolean).map((color, index) => (
                       <button
                         key={index}
                         onClick={() => toggleColorSelection(color)}
@@ -492,7 +459,7 @@ export function ColorMatchScreen({ onSwitchMode, onColorSelect }: ColorMatchScre
                       </button>
                     ))}
                   </div>
-                  {selectedColors.length >= 2 && (
+                  {selectedColor1 && selectedColor2 && (
                     <p className="text-xs text-purple-400 text-center mt-2">
                       ✓ Maximum 2 colors selected
                     </p>

@@ -140,7 +140,7 @@ export function SearchResultsScreen({ mode, results, onSelectSong, onBack, userQ
           ))}
         </div>
         
-        {mode === 'both' && onLoadMore && (
+        {onLoadMore && (
           <div className="absolute bottom-0 left-0 right-0 px-6 pb-6">
             <button
               onClick={onLoadMore}
@@ -150,7 +150,7 @@ export function SearchResultsScreen({ mode, results, onSelectSong, onBack, userQ
                 border: '1px solid rgba(139, 92, 246, 0.4)',
               }}
             >
-              추가 결과 요청
+              Load More
             </button>
           </div>
         )}

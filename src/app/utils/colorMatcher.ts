@@ -47,6 +47,22 @@ function colorDistance(lab1: [number, number, number], lab2: [number, number, nu
   return Math.sqrt(deltaL * deltaL + deltaA * deltaA + deltaB * deltaB);
 }
 
+function rgbToSaturation(rgb: [number, number, number]): number {
+  const [r, g, b] = rgb.map((v) => v / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  if (max <= 1e-6) return 0;
+  return (max - min) / max;
+}
+
+function applyNeutralPenalty(similarity: number, userRgb: [number, number, number], paletteRgb: [number, number, number]): number {
+  const userSat = rgbToSaturation(userRgb);
+  const palSat = rgbToSaturation(paletteRgb);
+  if (userSat >= 0.22 && palSat <= 0.10) return similarity * 0.55;
+  if (userSat >= 0.18 && palSat <= 0.08) return similarity * 0.65;
+  return similarity;
+}
+
 // Extract dominant color from an image URL using ColorThief
 export async function extractColorFromUrl(imageUrl: string): Promise<[number, number, number]> {
   return new Promise((resolve, reject) => {
@@ -258,35 +274,67 @@ export function calculateMultipleColorSimilarityWithPalette(
   }
   
   // For two colors: match each user color to the best palette color (allow same palette color if necessary)
-  const matches = userColors.map(user => {
-    let bestSim = 0;
-    let bestWeight = 0;
-    for (const p of albumPalette) {
-      const sim = calculateColorSimilarity(user, p.rgb);
-      if (sim > bestSim) {
-        bestSim = sim;
-        bestWeight = p.weight;
-      }
+  const palette = albumPalette.slice(0, 5);
+  const u1 = userColors[0];
+  const u2 = userColors[1];
+
+  type Pairing = {
+    sim1: number;
+    sim2: number;
+    w1: number;
+    w2: number;
+    same: boolean;
+  };
+
+  const pairings: Pairing[] = [];
+
+  for (let i = 0; i < palette.length; i++) {
+    for (let j = 0; j < palette.length; j++) {
+      const p1 = palette[i];
+      const p2 = palette[j];
+      let sim1 = calculateColorSimilarity(u1, p1.rgb);
+      let sim2 = calculateColorSimilarity(u2, p2.rgb);
+      sim1 = applyNeutralPenalty(sim1, u1, p1.rgb);
+      sim2 = applyNeutralPenalty(sim2, u2, p2.rgb);
+      pairings.push({
+        sim1,
+        sim2,
+        w1: p1.weight,
+        w2: p2.weight,
+        same: i === j,
+      });
     }
-    return { sim: bestSim, weight: bestWeight };
-  });
-  
-  // Base score: average of similarities
-  const base = matches.reduce((s, m) => s + m.sim, 0) / matches.length;
-  
-  // Ratio bonus: prefer weights close to equal split
-  // If only one palette color dominates, bonus is low
-  const w1 = matches[0]?.weight || 0;
-  const w2 = matches[1]?.weight || 0;
-  const sumW = Math.max(1e-6, w1 + w2);
-  const n1 = w1 / sumW;
-  const n2 = w2 / sumW;
-  const ratioDiff = Math.abs(n1 - n2); // 0 when equal, 1 when all in one
-  const ratioScore = 1 - Math.min(1, ratioDiff / 1); // 1 when equal, 0 when extreme
-  
-  // Bonus scaled to up to +15 points when both similarities are decent
-  const qualityFactor = Math.min(1, base / 100);
-  const bonus = 15 * ratioScore * qualityFactor;
-  
-  return Math.min(100, base + bonus);
+  }
+
+  const best = pairings.sort((a, b) => {
+    const aMin = Math.min(a.sim1, a.sim2);
+    const bMin = Math.min(b.sim1, b.sim2);
+    if (bMin !== aMin) return bMin - aMin;
+    const aAvg = (a.sim1 + a.sim2) / 2;
+    const bAvg = (b.sim1 + b.sim2) / 2;
+    return bAvg - aAvg;
+  })[0];
+
+  if (!best) return 0;
+
+  const minSim = Math.min(best.sim1, best.sim2);
+  const avgSim = (best.sim1 + best.sim2) / 2;
+
+  let base = minSim * 0.75 + avgSim * 0.25;
+
+  if (best.same) {
+    base *= 0.75;
+    return Math.min(100, Math.max(0, base));
+  }
+
+  const sumW = Math.max(1e-6, best.w1 + best.w2);
+  const n1 = best.w1 / sumW;
+  const n2 = best.w2 / sumW;
+  const ratioDiff = Math.abs(n1 - n2);
+  const ratioScore = 1 - Math.min(1, ratioDiff);
+
+  const qualityFactor = Math.min(1, minSim / 80);
+  const bonus = 18 * ratioScore * qualityFactor;
+
+  return Math.min(100, Math.max(0, base + bonus));
 }

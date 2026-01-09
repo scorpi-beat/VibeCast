@@ -3,7 +3,7 @@ import { Pipette, Image as ImageIcon, Palette, Search } from 'lucide-react';
 
 interface DualMatchScreenProps {
   onSwitchMode: (mode: 'lyric' | 'color' | 'both') => void;
-  onDualMatch: (lyrics: string, colors: { r: number; g: number; b: number }[], genre?: string) => void;
+  onDualMatch: (lyrics: string, colors: { r: number; g: number; b: number }[], genre?: string | string[]) => void;
 }
 
 const GENRES = [
@@ -20,7 +20,7 @@ const GENRES = [
 ];
 
 export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenProps) {
-  const [selectedGenre, setSelectedGenre] = useState('all');
+  const [selectedGenres, setSelectedGenres] = useState<string[]>(['all']);
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
   const [selectedColor, setSelectedColor] = useState<{ r: number; g: number; b: number } | null>(null);
   const [selectedColors, setSelectedColors] = useState<{ r: number; g: number; b: number }[]>([]);
@@ -32,6 +32,28 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
+
+  const toggleGenre = (genreId: string) => {
+    if (genreId === 'all') {
+      setSelectedGenres(['all']);
+      return;
+    }
+
+    const isSelected = selectedGenres.includes(genreId);
+
+    if (isSelected) {
+      const next = selectedGenres.filter((g) => g !== genreId);
+      setSelectedGenres(next.length === 0 ? ['all'] : next);
+      return;
+    }
+
+    const current = selectedGenres.filter((g) => g !== 'all');
+    if (current.length < 2) {
+      setSelectedGenres([...current, genreId]);
+      return;
+    }
+    setSelectedGenres([current[1], genreId]);
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -183,10 +205,30 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
     };
 
     setSelectedColor(color);
+    setSelectedColors(prev => {
+      const exists = prev.find(c => c.r === color.r && c.g === color.g && c.b === color.b);
+      if (exists) return prev;
+      if (prev.length < 2) return [...prev, color];
+      return [prev[0], color];
+    });
     setIsEyedropper(false);
   };
 
-  const handleColorPickerChange = (e: React.ChangeEvent<HTMLInputElement>, index?: number) => {
+  const toggleColorSelection = (color: { r: number; g: number; b: number }) => {
+    setSelectedColors(prev => {
+      const idx = prev.findIndex(c => c.r === color.r && c.g === color.g && c.b === color.b);
+      if (idx >= 0) {
+        const next = prev.filter((_, i) => i !== idx);
+        setSelectedColor(next[0] || null);
+        return next;
+      }
+      const next = prev.length < 2 ? [...prev, color] : [prev[0], color];
+      setSelectedColor(next[0] || null);
+      return next;
+    });
+  };
+
+  const handleColorPickerChange = (e: React.ChangeEvent<HTMLInputElement>, index: 0 | 1) => {
     const hex = e.target.value;
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
@@ -194,17 +236,15 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
     const color = { r, g, b };
     setSelectedColor(color);
     setSelectedColors(prev => {
-      const next = [...prev];
-      if (typeof index === 'number') {
-        next[index] = color;
+      const current = [...prev];
+      if (index === 0) {
+        const next = [color, current[1]].filter(Boolean) as { r: number; g: number; b: number }[];
         return next.slice(0, 2);
       }
-      if (next.length < 2) {
-        next.push(color);
-        return next;
+      if (current[0]) {
+        return [current[0], color].slice(0, 2);
       }
-      next[1] = color;
-      return next.slice(0, 2);
+      return [color];
     });
   };
 
@@ -219,7 +259,9 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
       return;
     }
 
-    onDualMatch(lyrics, selectedColors, selectedGenre === 'all' ? undefined : selectedGenre);
+    const effectiveGenre: string | string[] =
+      selectedGenres.includes('all') && selectedGenres.length === 1 ? 'all' : selectedGenres;
+    onDualMatch(lyrics, selectedColors, effectiveGenre);
   };
 
   const colorToHex = (color: { r: number; g: number; b: number }) => {
@@ -297,13 +339,13 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
             {GENRES.map((genre) => (
               <button
                 key={genre.id}
-                onClick={() => setSelectedGenre(genre.id)}
+                onClick={() => toggleGenre(genre.id)}
                 className="py-2.5 px-3 rounded-xl text-xs font-medium transition-all"
                 style={{
-                  background: selectedGenre === genre.id
+                  background: selectedGenres.includes(genre.id)
                     ? 'linear-gradient(135deg, #8B5CF6 0%, #3B82F6 100%)'
                     : 'rgba(255, 255, 255, 0.05)',
-                  border: selectedGenre === genre.id
+                  border: selectedGenres.includes(genre.id)
                     ? '1px solid rgba(139, 92, 246, 0.5)'
                     : '1px solid rgba(255, 255, 255, 0.1)',
                 }}
@@ -384,15 +426,19 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
               {selectedColors.length > 0 && (
                 <div className="flex items-center gap-4">
                   {selectedColors.map((c, i) => (
-                    <div key={i} className="text-center">
+                    <button key={i} onClick={() => toggleColorSelection(c)} className="text-center transition-all active:scale-95">
                       <div 
-                        className="w-12 h-12 rounded-full mx-auto mb-2 border-2 border-white/30"
+                        className="w-12 h-12 rounded-full mx-auto mb-2 border-2 border-white/30 relative"
                         style={{ background: colorToHex(c) }}
-                      />
+                      >
+                        <div className="absolute inset-0 rounded-full bg-black/50 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                          <span className="text-white text-xl font-bold">×</span>
+                        </div>
+                      </div>
                       <p className="text-xs font-mono text-gray-400">
                         {colorToHex(c).toUpperCase()}
                       </p>
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -488,23 +534,12 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
                     </p>
                     <div className="flex justify-center gap-3">
                       {extractedPalette.map((paletteColor, index) => {
-                        const isSelected = selectedColor && 
-                          paletteColor.r === selectedColor.r && 
-                          paletteColor.g === selectedColor.g && 
-                          paletteColor.b === selectedColor.b;
+                        const isSelected = selectedColors.some(c => c.r === paletteColor.r && c.g === paletteColor.g && c.b === paletteColor.b);
                         
                         return (
                           <button
                             key={index}
-                            onClick={() => {
-                              setSelectedColor(paletteColor);
-                              setSelectedColors(prev => {
-                                const exists = prev.find(c => c.r === paletteColor.r && c.g === paletteColor.g && c.b === paletteColor.b);
-                                if (exists) return prev;
-                                if (prev.length < 2) return [...prev, paletteColor];
-                                return [prev[0], paletteColor];
-                              });
-                            }}
+                            onClick={() => toggleColorSelection(paletteColor)}
                             className="flex flex-col items-center gap-2 transition-all active:scale-95"
                           >
                             <div 
@@ -523,11 +558,11 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
                               <p className="text-xs font-mono text-gray-400">
                                 {colorToHex(paletteColor).toUpperCase()}
                               </p>
-                              {isSelected && (
-                                <p className="text-xs text-purple-400 font-semibold mt-0.5">
+                                {isSelected && (
+                                  <p className="text-xs text-purple-400 font-semibold mt-0.5">
                                   ✓ Selected
-                                </p>
-                              )}
+                                  </p>
+                                )}
                             </div>
                           </button>
                         );
@@ -547,18 +582,22 @@ export function DualMatchScreen({ onSwitchMode, onDualMatch }: DualMatchScreenPr
                   >
                     <div className="flex gap-3">
                       {selectedColors.map((c, i) => (
-                        <div key={i} className="flex items-center gap-3">
+                        <button key={i} onClick={() => toggleColorSelection(c)} className="flex items-center gap-3 transition-all active:scale-95">
                           <div 
-                            className="size-12 rounded-full border-2 border-white/30 flex-shrink-0"
+                            className="size-12 rounded-full border-2 border-white/30 flex-shrink-0 relative"
                             style={{ background: colorToHex(c) }}
-                          />
+                          >
+                            <div className="absolute inset-0 rounded-full bg-black/50 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                              <span className="text-white text-xl font-bold">×</span>
+                            </div>
+                          </div>
                           <div>
                             <p className="text-sm font-medium">Selected Color {i + 1}</p>
                             <p className="text-xs text-gray-500 font-mono">
                               {colorToHex(c)} • RGB({c.r}, {c.g}, {c.b})
                             </p>
                           </div>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   </div>

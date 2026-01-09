@@ -28,14 +28,44 @@ app.get("/make-server-5d9f9329/health", (c) => {
 // Search by lyrics using iTunes API (simple and reliable!)
 app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
   try {
-    const { lyrics, genre } = await c.req.json();
+    const { lyrics, genre, seenIds, offset, more } = await c.req.json();
     
     console.log('\n========================================');
     console.log('🔍 LYRICS SEARCH REQUEST');
     console.log('========================================');
     console.log('Query:', lyrics);
     console.log('Genre:', genre || 'all');
+    console.log('Seen IDs:', seenIds?.length || 0);
     console.log('----------------------------------------\n');
+
+    const parsedOffsetRaw = typeof offset === 'number' ? offset : Number(offset);
+    const useOffsetPaging = Number.isFinite(parsedOffsetRaw) && parsedOffsetRaw > 0;
+    const pageOffset = Math.max(0, Math.floor(Number.isFinite(parsedOffsetRaw) ? parsedOffsetRaw : 0));
+    const pageSize = 10;
+    const useMoreSearch = !!more && !useOffsetPaging;
+    const queryMultiplier = useMoreSearch ? 1.5 : 1;
+    const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const normalizeKeyPart = (value: any) =>
+      String(value ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
+    const compactKeyPart = (value: string) => value.replace(/[^a-z0-9]+/g, '');
+    const makeTrackKey = (artist: any, title: any) => `${normalizeKeyPart(artist)}-${normalizeKeyPart(title)}`;
+    const makeTrackKeyCompact = (artist: any, title: any) =>
+      `${compactKeyPart(normalizeKeyPart(artist))}-${compactKeyPart(normalizeKeyPart(title))}`;
+    const normalizeSeenId = (value: any) => normalizeKeyPart(value).replace(/-+/g, '-');
+    const compactSeenId = (value: string) => value.replace(/[^a-z0-9-]+/g, '').replace(/-+/g, '-');
+
+    const seenSet = new Set<string>();
+    const seenList = Array.isArray(seenIds) ? seenIds : [];
+    for (const raw of seenList) {
+      const norm = normalizeSeenId(raw);
+      if (!norm) continue;
+      seenSet.add(norm);
+      const compact = compactSeenId(norm);
+      if (compact) seenSet.add(compact);
+    }
 
     let results = [];
 
@@ -43,23 +73,50 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
     console.log('🎵 Searching iTunes API...\n');
     
     try {
-      // Build search term
-      let searchTerm = lyrics;
-      if (genre && genre !== 'all') {
-        searchTerm = `${lyrics} ${genre}`;
-      }
-      
-      console.log(`📝 Search term: "${searchTerm}"\n`);
-
       // Try multiple search strategies
-      const searchStrategies = [
-        searchTerm,
-        `${lyrics} song`,
-        lyrics,
-      ];
+      const baseStrategies = [lyrics];
+      const rawTokens = String(lyrics || '')
+        .trim()
+        .split(/\s+/g)
+        .filter(Boolean);
+      const first4 = rawTokens.slice(0, 4).join(' ');
+      const first2 = rawTokens.slice(0, 2).join(' ');
+      const longest = rawTokens.reduce((a, b) => (b.length > a.length ? b : a), '');
+      const significant = rawTokens.filter((t) => t.length > 3).slice(0, 4).join(' ');
+      const pagingExtras = (useOffsetPaging || useMoreSearch)
+        ? [
+            `${lyrics} music`,
+            `${lyrics} official`,
+            `${lyrics} remix`,
+            `${lyrics} live`,
+            `${lyrics} acoustic`,
+            `${lyrics} cover`,
+          ]
+        : [];
+      const genreStrategies =
+        genre && genre !== 'all' ? [`${lyrics} ${genre}`, `${lyrics} song ${genre}`, `${lyrics} music ${genre}`] : [];
+      const moreStrategies = useMoreSearch
+        ? [
+            `${lyrics} song`,
+            `${lyrics} lyrics`,
+            first4,
+            `${first4} song`,
+            first2,
+            significant,
+            longest,
+            `${longest} song`,
+          ].filter((t) => String(t || '').trim().length >= 2)
+        : [];
+      const searchStrategies = Array.from(
+        new Set([...baseStrategies, ...genreStrategies, ...pagingExtras, ...moreStrategies].map((t) => String(t).trim())),
+      ).filter(Boolean);
 
       const allTracks: any[] = [];
 
+      const targetCount = useOffsetPaging
+        ? Math.max(50, pageOffset + pageSize + 20)
+        : Math.round(80 * queryMultiplier);
+      const hardCap = useMoreSearch ? 420 : targetCount;
       for (const term of searchStrategies) {
         console.log(`  🔎 Trying: "${term}"`);
         
@@ -75,6 +132,40 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
           } else {
             console.log(`  ⏭️  No results`);
           }
+        }
+        if (!useMoreSearch && allTracks.length >= targetCount) break;
+        if (useMoreSearch) {
+          if (allTracks.length >= hardCap) break;
+          const uniqueNow = Array.from(new Map(allTracks.map((t: any) => [t.trackId, t])).values());
+          let filteredNow = uniqueNow;
+          if (genre && genre !== 'all') {
+            const genreLower = genre.toLowerCase();
+            const genreMap: { [key: string]: string[] } = {
+              'pop': ['pop', 'dance'],
+              'rock': ['rock', 'alternative', 'indie', 'punk', 'metal'],
+              'hip-hop': ['hip', 'hop', 'rap'],
+              'r&b': ['r&b', 'soul'],
+              'electronic': ['electronic', 'edm', 'house', 'techno'],
+              'indie': ['indie', 'alternative'],
+              'jazz': ['jazz', 'blues'],
+              'country': ['country', 'folk'],
+              'latin': ['latin', 'reggaeton'],
+              'k-pop': ['k-pop', 'kpop', 'korean'],
+            };
+            const genreKeywords = genreMap[genreLower] || [genreLower];
+            const byGenre = uniqueNow.filter((track: any) => {
+              const trackGenre = (track.primaryGenreName || '').toLowerCase();
+              return genreKeywords.some((keyword) => trackGenre.includes(keyword));
+            });
+            filteredNow = byGenre.length < 3 ? uniqueNow : byGenre;
+          }
+          const unseenNow = filteredNow.filter((track: any) => {
+            const trackId = String(track.trackId);
+            const key = makeTrackKey(track.artistName, track.trackName);
+            const keyCompact = makeTrackKeyCompact(track.artistName, track.trackName);
+            return !seenSet.has(trackId) && !seenSet.has(key) && !seenSet.has(keyCompact);
+          });
+          if (unseenNow.length >= pageSize + 20) break;
         }
       }
 
@@ -121,36 +212,73 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
           new Map(filteredTracks.map(track => [track.trackId, track])).values()
         );
 
+        const candidateTracks = useOffsetPaging
+          ? uniqueTracks
+          : uniqueTracks.filter(track => {
+              const trackId = String(track.trackId);
+              const key = makeTrackKey(track.artistName, track.trackName);
+              const keyCompact = makeTrackKeyCompact(track.artistName, track.trackName);
+              return !seenSet.has(trackId) && !seenSet.has(key) && !seenSet.has(keyCompact);
+            });
+
         // Rank results by keyword match strength (title > artist > album)
         const q = (lyrics || '').trim().toLowerCase();
         const norm = (s?: string) => (s || '').trim().toLowerCase();
-        const wordBoundaryRegex = new RegExp(`(^|\\s)${q}(\\s|$)`);
+        const wordBoundaryRegex = new RegExp(`(^|\\s)${escapeRegExp(q)}(\\s|$)`);
         
-        const scored = uniqueTracks.map((track: any, idx: number) => {
+        const scored = candidateTracks.map((track: any, idx: number) => {
           const title = norm(track.trackName);
           const album = norm(track.collectionName);
           const artist = norm(track.artistName);
           let score = 0;
-          if (title === q) score += 100;
-          else if (wordBoundaryRegex.test(title)) score += 90;
-          else if (title.includes(q)) score += 80;
+          if (title === q) score += 60;
+          else if (wordBoundaryRegex.test(title)) score += 50;
+          else if (title.includes(q)) score += 40;
           
-          if (artist === q) score += 30;
+          if (artist === q) score += 25;
           else if (artist.includes(q)) score += 15;
           
           // Album lower priority than title/artist
-          if (album === q) score += 20;
+          if (album === q) score += 15;
           else if (album.includes(q)) score += 10;
           
           // Tiebreaker: early items keep slight priority
-          const tiebreaker = (uniqueTracks.length - idx) * 0.001;
-          return { track, score: score + tiebreaker };
+          const tiebreaker = (candidateTracks.length - idx) * 0.001;
+          return { track, score: Math.min(100, score) + tiebreaker };
         });
         
         const sorted = scored.sort((a, b) => b.score - a.score).map(x => x.track);
         
-        // Format top 10
-        results = sorted.slice(0, 10).map((track: any) => ({
+        const start = useOffsetPaging ? pageOffset : 0;
+        const end = start + pageSize;
+        let pageTracks = sorted.slice(start, end);
+
+        if (useOffsetPaging && pageTracks.length === 0 && seenSet.size > 0) {
+          const unseenFallback = uniqueTracks.filter((track: any) => {
+            const trackId = String(track.trackId);
+            const key = makeTrackKey(track.artistName, track.trackName);
+            const keyCompact = makeTrackKeyCompact(track.artistName, track.trackName);
+            return !seenSet.has(trackId) && !seenSet.has(key) && !seenSet.has(keyCompact);
+          });
+          const fallbackScored = unseenFallback.map((track: any, idx: number) => {
+            const title = norm(track.trackName);
+            const album = norm(track.collectionName);
+            const artist = norm(track.artistName);
+            let score = 0;
+            if (title === q) score += 60;
+            else if (wordBoundaryRegex.test(title)) score += 50;
+            else if (title.includes(q)) score += 40;
+            if (artist === q) score += 25;
+            else if (artist.includes(q)) score += 15;
+            if (album === q) score += 15;
+            else if (album.includes(q)) score += 10;
+            const tiebreaker = (unseenFallback.length - idx) * 0.001;
+            return { track, score: Math.min(100, score) + tiebreaker };
+          });
+          pageTracks = fallbackScored.sort((a, b) => b.score - a.score).map(x => x.track).slice(0, pageSize);
+        }
+
+        results = pageTracks.map((track: any) => ({
           title: track.trackName,
           artist: track.artistName || 'Unknown Artist',
           album: track.collectionName || track.trackName,
@@ -178,6 +306,7 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
       console.log('🔄 Fallback: Genius scraping\n');
       
       try {
+        const seenSet = new Set((Array.isArray(seenIds) ? seenIds : []).map((id: any) => String(id).toLowerCase()));
         const geniusSearchUrl = `https://genius.com/search?q=${encodeURIComponent(lyrics)}`;
         console.log('📡 Genius URL:', geniusSearchUrl);
         
@@ -217,7 +346,8 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
                 for (const section of data.searchResults.sections) {
                   if (section.type === 'song' || section.type === 'top_hit') {
                     for (const hit of section.hits || []) {
-                      if (results.length >= 10) break;
+                      const needed = useOffsetPaging ? (pageOffset + pageSize) : pageSize;
+                      if (results.length >= needed) break;
                       
                       const result = hit.result;
                       if (!result) continue;
@@ -226,6 +356,12 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
                       const artist = result.primary_artist?.name || 'Unknown Artist';
                       const titleLower = title.toLowerCase();
                       
+                      if (!useOffsetPaging) {
+                        // Check against seenIds
+                        const key = `${artist}-${title}`.toLowerCase();
+                        if (seenSet.has(key)) continue;
+                      }
+
                       // Must have search term in title
                       if (!titleLower.includes(searchLower)) continue;
                       
@@ -241,7 +377,8 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
                       });
                     }
                   }
-                  if (results.length >= 10) break;
+                  const needed = useOffsetPaging ? (pageOffset + pageSize) : pageSize;
+                  if (results.length >= needed) break;
                 }
               }
             } catch (parseError) {
@@ -250,6 +387,9 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
           }
         }
         
+        if (useOffsetPaging && results.length > 0) {
+          results = results.slice(pageOffset, pageOffset + pageSize);
+        }
         console.log(`✅ Genius fallback: ${results.length} songs\n`);
       } catch (error) {
         console.log(`❌ Genius fallback failed:`, error.message);
@@ -270,22 +410,119 @@ app.post("/make-server-5d9f9329/search-lyrics", async (c) => {
 
 app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
   try {
-    const { lyrics, color, colors, genre, seenKeys } = await c.req.json();
+    const { lyrics, color, colors, genre, genres, seenKeys, more, clientRescore } = await c.req.json();
     const primaryColor = Array.isArray(colors) && colors.length > 0 ? colors[0] : color;
     const colorName = primaryColor ? getColorName(primaryColor.r, primaryColor.g, primaryColor.b) : '';
     const colorHex = primaryColor ? rgbToHex(primaryColor.r, primaryColor.g, primaryColor.b) : '';
+    const selectedGenres: string[] =
+      Array.isArray(genres) && genres.length > 0 ? genres : genre && genre !== 'all' ? [genre] : [];
+    const hasGenreFilter = selectedGenres.length > 0;
     let baseTracks: any[] = [];
     let results: any[] = [];
-    try {
-      let searchTerm = lyrics;
-      if (genre && genre !== 'all') {
-        searchTerm = `${lyrics} ${genre}`;
+    const keywordMultiplier = 2;
+    const queryMultiplier = more ? 1.5 : 1;
+    const keyOfTrack = (t: any) => `${(t.artistName || '').trim().toLowerCase()}-${(t.trackName || '').trim().toLowerCase()}`;
+    const seenKeySet = new Set<string>(
+      (Array.isArray(seenKeys) ? seenKeys : []).map((k: any) => String(k).trim().toLowerCase()),
+    );
+
+    if (clientRescore) {
+      const clampLimit = (limit: number) => Math.min(200, Math.max(1, Math.floor(limit)));
+      const searchStrategies: { term: string; limit: number }[] = [];
+      if (hasGenreFilter) {
+        for (const g of selectedGenres.slice(0, 2)) {
+          searchStrategies.push({ term: `${lyrics} ${g}`, limit: clampLimit(140 * keywordMultiplier) });
+          searchStrategies.push({ term: `${lyrics} song ${g}`, limit: clampLimit(90 * keywordMultiplier) });
+          searchStrategies.push({ term: `${lyrics} music ${g}`, limit: clampLimit(70 * keywordMultiplier) });
+        }
+        searchStrategies.push({ term: lyrics, limit: clampLimit(90 * keywordMultiplier) });
+      } else {
+        searchStrategies.push({ term: lyrics, limit: clampLimit(160 * keywordMultiplier) });
+        searchStrategies.push({ term: `${lyrics} song`, limit: clampLimit(110 * keywordMultiplier) });
+        searchStrategies.push({ term: `${lyrics} music`, limit: clampLimit(90 * keywordMultiplier) });
       }
-      const searchStrategies = [
-        { term: searchTerm, limit: 50 },
-        { term: `${lyrics} song`, limit: 30 },
-        { term: lyrics, limit: 20 },
-      ];
+
+      const collected: any[] = [];
+      for (const strategy of searchStrategies) {
+        try {
+          const response = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(strategy.term)}&media=music&entity=song&limit=${strategy.limit}`,
+          );
+          if (response.ok) {
+            const data = await response.json();
+            if (data.results && data.results.length > 0) collected.push(...data.results);
+          }
+        } catch {}
+        if (collected.length >= Math.round(220 * queryMultiplier * keywordMultiplier)) break;
+      }
+
+      let filteredTracks = collected;
+      if (hasGenreFilter) {
+        const genreMap: { [key: string]: string[] } = {
+          'pop': ['pop', 'dance'],
+          'rock': ['rock', 'alternative', 'indie', 'punk', 'metal'],
+          'hip-hop': ['hip', 'hop', 'rap'],
+          'r&b': ['r&b', 'soul'],
+          'electronic': ['electronic', 'edm', 'house', 'techno'],
+          'indie': ['indie', 'alternative'],
+          'jazz': ['jazz', 'blues'],
+          'country': ['country', 'folk'],
+          'latin': ['latin', 'reggaeton'],
+          'k-pop': ['k-pop', 'kpop', 'korean'],
+        };
+        const genreKeywords = selectedGenres
+          .slice(0, 2)
+          .flatMap((g) => {
+            const gl = String(g).toLowerCase();
+            return genreMap[gl] || [gl];
+          });
+        const byGenre = collected.filter((track: any) => {
+          const trackGenre = (track.primaryGenreName || '').toLowerCase();
+          return genreKeywords.some((keyword) => trackGenre.includes(keyword));
+        });
+        if (byGenre.length >= 10) filteredTracks = byGenre;
+      }
+
+      const uniqueTracks = Array.from(
+        new Map(filteredTracks.map((track: any) => [track.trackId, track])).values(),
+      ).filter((t: any) => !seenKeySet.has(keyOfTrack(t)));
+
+      const candidates = uniqueTracks.slice(0, Math.round(60 * queryMultiplier)).map((t: any) => ({
+        title: t.trackName,
+        artist: t.artistName || 'Unknown Artist',
+        album: t.collectionName || t.trackName,
+        albumArt: t.artworkUrl100?.replace('100x100', '600x600') || 'https://via.placeholder.com/600x600/1a1a1a/9333ea?text=No+Art',
+        previewUrl: t.previewUrl,
+        spotifyUrl: t.trackViewUrl,
+      }));
+
+      return c.json({ results: candidates });
+    }
+
+    try {
+      const clampLimit = (limit: number) => Math.min(200, Math.max(1, Math.floor(limit)));
+      const baseStrategies: { term: string; limit: number }[] = [];
+      if (hasGenreFilter) {
+        for (const g of selectedGenres.slice(0, 2)) {
+          baseStrategies.push({ term: `${lyrics} ${g}`, limit: clampLimit(100 * keywordMultiplier) });
+          baseStrategies.push({ term: `${lyrics} song ${g}`, limit: clampLimit(50 * keywordMultiplier) });
+        }
+        baseStrategies.push({ term: lyrics, limit: clampLimit(40 * keywordMultiplier) });
+      } else {
+        baseStrategies.push({ term: lyrics, limit: clampLimit(100 * keywordMultiplier) });
+        baseStrategies.push({ term: `${lyrics} song`, limit: clampLimit(50 * keywordMultiplier) });
+        baseStrategies.push({ term: lyrics, limit: clampLimit(30 * keywordMultiplier) });
+      }
+      const extraStrategies = more
+        ? [
+            { term: `${lyrics} music`, limit: 50 },
+            {
+              term: hasGenreFilter ? `${lyrics} ${selectedGenres[0]} music` : `${lyrics} official`,
+              limit: 50,
+            },
+          ]
+        : [];
+      const searchStrategies = [...baseStrategies, ...extraStrategies];
       const allTracks: any[] = [];
       for (const strategy of searchStrategies) {
         const response = await fetch(
@@ -297,12 +534,11 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
             allTracks.push(...data.results);
           }
         }
-        if (allTracks.length >= 100) break;
+        if (allTracks.length >= Math.round(120 * queryMultiplier * keywordMultiplier)) break;
       }
       if (allTracks.length > 0) {
         let filteredTracks = allTracks;
-        if (genre && genre !== 'all') {
-          const genreLower = genre.toLowerCase();
+        if (hasGenreFilter) {
           const genreMap: { [key: string]: string[] } = {
             'pop': ['pop', 'dance'],
             'rock': ['rock', 'alternative', 'indie', 'punk', 'metal'],
@@ -315,7 +551,12 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
             'latin': ['latin', 'reggaeton'],
             'k-pop': ['k-pop', 'kpop', 'korean'],
           };
-          const genreKeywords = genreMap[genreLower] || [genreLower];
+          const genreKeywords = selectedGenres
+            .slice(0, 2)
+            .flatMap((g) => {
+              const gl = String(g).toLowerCase();
+              return genreMap[gl] || [gl];
+            });
           filteredTracks = allTracks.filter((track: any) => {
             const trackGenre = (track.primaryGenreName || '').toLowerCase();
             return genreKeywords.some(keyword => trackGenre.includes(keyword));
@@ -328,7 +569,7 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
           new Map(filteredTracks.map(track => [track.trackId, track])).values()
         );
         const tracksWithColorScore: any[] = [];
-        const maxToProcess = Math.min(50, uniqueTracks.length);
+        const maxToProcess = Math.min(Math.round(50 * queryMultiplier), uniqueTracks.length);
         for (const track of uniqueTracks.slice(0, maxToProcess)) {
           try {
             const albumArtUrl = track.artworkUrl100;
@@ -352,7 +593,8 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
                 colorSimilarity = Math.max(0, 100 - colorDistance);
               }
               const lyricScore = 100;
-              const totalScore = (colorSimilarity * 0.85) + (lyricScore * 0.15);
+              // Adjusted weights: Color 60%, Lyrics 40% (User requested more lyric weight)
+              const totalScore = (colorSimilarity * 0.60) + (lyricScore * 0.40);
               tracksWithColorScore.push({
                 ...track,
                 colorSimilarity,
@@ -381,14 +623,15 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
         }
         tracksWithColorScore.sort((a, b) => b.totalScore - a.totalScore);
         const highQualityTracks = tracksWithColorScore.filter(track => track.totalScore >= 50);
-        const slice11to20 = highQualityTracks.slice(10, 20).map((track: any, index: number) => {
+        baseTracks = highQualityTracks.map((track: any, index: number) => {
           return formatTrackResult(track, index);
         });
-        baseTracks = slice11to20;
       }
     } catch {}
     try {
-      const modifiers = ['remix', 'live', 'acoustic', 'extended', 'feat', 'cover', 'demo', 'radio edit'];
+      const modifiers = more
+        ? ['remix', 'live', 'acoustic', 'extended', 'feat', 'cover', 'demo', 'radio edit', 'piano', 'instrumental', 'version', 'karaoke']
+        : ['remix', 'live', 'acoustic', 'extended', 'feat', 'cover', 'demo', 'radio edit'];
       const modifierTerms = modifiers.map(m => `${lyrics} ${m}`);
       const extraStrategies = [
         ...modifierTerms.map(term => ({ term, limit: 25 })),
@@ -404,13 +647,13 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
             extraTracks.push(...data.results);
           }
         }
-        if (extraTracks.length >= 120) break;
+        if (extraTracks.length >= Math.round(120 * queryMultiplier)) break;
       }
       const uniqueExtraTracks = Array.from(
         new Map(extraTracks.map(track => [track.trackId, track])).values()
       );
       const extraWithScores: any[] = [];
-      for (const track of uniqueExtraTracks.slice(0, 60)) {
+      for (const track of uniqueExtraTracks.slice(0, Math.round(60 * queryMultiplier))) {
         try {
           const albumArtUrl = track.artworkUrl100;
           if (!albumArtUrl) continue;
@@ -425,7 +668,8 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
             }
           }
           const lyricScore = 100;
-          const totalScore = (colorSimilarity * 0.85) + (lyricScore * 0.15);
+          // Adjusted weights: Color 60%, Lyrics 40%
+          const totalScore = (colorSimilarity * 0.60) + (lyricScore * 0.40);
           const formatted = formatTrackResult({
             ...track,
             colorSimilarity,
@@ -436,8 +680,10 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
           extraWithScores.push(formatted);
         } catch {}
       }
-      const keyOf = (r: any) => `${(r.artist || '').toLowerCase()}-${(r.title || '').toLowerCase()}`;
-      const seen = new Set<string>(Array.isArray(seenKeys) ? seenKeys : []);
+      const keyOf = (r: any) => `${(r.artist || '').trim().toLowerCase()}-${(r.title || '').trim().toLowerCase()}`;
+      const seen = new Set<string>(
+        (Array.isArray(seenKeys) ? seenKeys : []).map((k: any) => String(k).trim().toLowerCase()),
+      );
       const mergedPool: any[] = [];
       const pushUnique = (r: any) => {
         const k = keyOf(r);
@@ -459,7 +705,7 @@ app.post("/make-server-5d9f9329/dual-match/more", async (c) => {
 // Match albums by user-selected color (WEB SCRAPING Google Images!)
 app.post("/make-server-5d9f9329/match-color", async (c) => {
   try {
-    const { color, colors, genre, genres, imageBase64 } = await c.req.json();
+    const { color, colors, genre, genres, imageBase64, seenIds, more } = await c.req.json();
     
     // Support both single color (legacy) and multiple colors (new)
     const selectedColors = colors || (color ? [color] : []);
@@ -472,6 +718,7 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
         ? [genre]
         : [];
     const hasGenreFilter = selectedGenres.length > 0;
+    const queryMultiplier = more ? 1.5 : 1;
     
     if (selectedColors.length === 0) {
       return c.json({ error: 'No colors provided' }, 400);
@@ -547,12 +794,20 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
           searchQueries.push(`${colorName} ${g} album cover`);
           searchQueries.push(`${colorName} ${g} album art`);
           searchQueries.push(`${colorName} ${g} album`);
+          if (more) {
+            searchQueries.push(`${colorName} ${g} album cover art`);
+            searchQueries.push(`${colorName} ${g} vinyl cover`);
+          }
         }
       } else {
         searchQueries.push(`${colorName} album cover`);
         searchQueries.push(`${colorName} album art`);
         searchQueries.push(`${colorName} color album`);
         searchQueries.push(`${colorHex} album cover`);
+        if (more) {
+          searchQueries.push(`${colorName} vinyl album cover`);
+          searchQueries.push(`${colorName} record cover`);
+        }
       }
 
       console.log(`🔍 Google queries:`, searchQueries);
@@ -579,7 +834,7 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
           if (imageUrlMatches && imageUrlMatches.length > 0) {
             console.log(`  ✅ Found ${imageUrlMatches.length} images`);
             
-            const maxResults = Math.min(30, imageUrlMatches.length);
+            const maxResults = Math.min(Math.round(35 * queryMultiplier), imageUrlMatches.length);
             
             for (let i = 0; i < maxResults; i++) {
               try {
@@ -621,8 +876,8 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
           }
         }
         
-        if (allResults.length >= 100) {
-          console.log(`  ℹ️ Reached 100 results from Google, stopping`);
+    if (allResults.length >= 120) {
+          console.log(`  ℹ️ Reached 120 results from Google, stopping`);
           break;
         }
       }
@@ -674,7 +929,7 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
       console.log(`🔍 iTunes search terms:`, searchTerms);
       
       // Increase album cap when genre is restricted to keep enough results
-      const maxAlbums = hasGenreFilter ? 400 : 300;
+      const maxAlbums = Math.round((hasGenreFilter ? 400 : 300) * queryMultiplier);
 
       for (const searchTerm of searchTerms) {
         console.log(`\n  Searching iTunes: "${searchTerm}"`);
@@ -731,9 +986,21 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
       console.log(`\n✅ Total collected: ${allResults.length} unique albums from iTunes`);
       
       if (allResults.length > 0) {
+        // Filter out seen IDs if provided
+        let filteredResults = allResults;
+        if (seenIds && seenIds.length > 0) {
+           const seenSet = new Set(seenIds.map((id: string) => String(id).toLowerCase()));
+           
+           filteredResults = allResults.filter(r => {
+             const key = `${(r.artist || '').toLowerCase()}-${(r.title || '').toLowerCase()}`; 
+             return !seenSet.has(key);
+           });
+           console.log(`  🔎 Filtered ${allResults.length - filteredResults.length} seen albums`);
+        }
+
         // Return more albums when genre is constrained to give frontend richer pool
-        const maxToSend = hasGenreFilter ? 300 : 200;
-        results = allResults.slice(0, maxToSend);
+        const maxToSend = Math.round((hasGenreFilter ? 300 : 200) * queryMultiplier);
+        results = filteredResults.slice(0, maxToSend);
         console.log(`📦 Sending ${results.length} albums to frontend for color analysis...\n`);
       } else {
         console.log('⚠️ No albums found in iTunes API');
@@ -797,7 +1064,7 @@ app.post("/make-server-5d9f9329/match-color", async (c) => {
               console.log(`  ✅ Found ${imageUrlMatches.length} images`);
               
               // CHANGED: Collect more results (up to 50 per query instead of 20)
-              const maxResults = Math.min(50, imageUrlMatches.length);
+              const maxResults = Math.min(Math.round(50 * queryMultiplier), imageUrlMatches.length);
               
               for (let i = 0; i < maxResults; i++) {
                 try {
@@ -1069,7 +1336,10 @@ function getGoogleColorFilter(colorName: string): string {
 // DUAL MATCH: Search by both lyrics AND color
 app.post("/make-server-5d9f9329/dual-match", async (c) => {
   try {
-    const { lyrics, color, colors, imageBase64, genre } = await c.req.json();
+    const { lyrics, color, colors, imageBase64, genre, genres, clientRescore } = await c.req.json();
+    const selectedGenres: string[] =
+      Array.isArray(genres) && genres.length > 0 ? genres : genre && genre !== 'all' ? [genre] : [];
+    const hasGenreFilter = selectedGenres.length > 0;
     
     console.log('\n========================================');
     console.log('🎯 DUAL MATCH REQUEST (Lyrics + Color)');
@@ -1077,7 +1347,7 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
     console.log('Lyrics:', lyrics);
     console.log('Color RGB:', color);
     console.log('Has image:', !!imageBase64);
-    console.log('Genre:', genre || 'all');
+    console.log('Genre:', hasGenreFilter ? selectedGenres.join(', ') : 'all');
     console.log('----------------------------------------\n');
 
     // Extract color palette from uploaded image
@@ -1101,9 +1371,92 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
     
     console.log(`🎨 Target Color: ${colorName} (${colorHex})`);
     console.log(`🎵 Lyrics: "${lyrics}"`);
-    console.log(`🎸 Genre: ${genre || 'all'}\n`);
+    console.log(`🎸 Genre: ${hasGenreFilter ? selectedGenres.join(', ') : 'all'}\n`);
 
     let results: any[] = [];
+
+    if (clientRescore) {
+      const keywordMultiplier = 2;
+      const maxTracksToCollect = 240;
+      const clampLimit = (limit: number) => Math.min(200, Math.max(1, Math.floor(limit)));
+
+      const buildStrategies = (baseLyrics: string) => {
+        const strategies: { term: string; limit: number }[] = [];
+        if (hasGenreFilter) {
+          for (const g of selectedGenres.slice(0, 2)) {
+            strategies.push({ term: `${baseLyrics} ${g}`, limit: clampLimit(80 * keywordMultiplier) });
+            strategies.push({ term: `${baseLyrics} song ${g}`, limit: clampLimit(60 * keywordMultiplier) });
+            strategies.push({ term: `${baseLyrics} music ${g}`, limit: clampLimit(50 * keywordMultiplier) });
+          }
+          strategies.push({ term: baseLyrics, limit: clampLimit(70 * keywordMultiplier) });
+        } else {
+          strategies.push({ term: baseLyrics, limit: clampLimit(120 * keywordMultiplier) });
+          strategies.push({ term: `${baseLyrics} song`, limit: clampLimit(90 * keywordMultiplier) });
+          strategies.push({ term: `${baseLyrics} music`, limit: clampLimit(70 * keywordMultiplier) });
+        }
+        return strategies;
+      };
+
+      const collected: any[] = [];
+      for (const strategy of buildStrategies(lyrics)) {
+        try {
+          const response = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(strategy.term)}&media=music&entity=song&limit=${strategy.limit}`,
+          );
+          if (response.ok) {
+            const data = await response.json();
+            if (data.results && data.results.length > 0) collected.push(...data.results);
+          }
+        } catch {}
+        if (collected.length >= maxTracksToCollect) break;
+      }
+
+      let filteredTracks = collected;
+      if (hasGenreFilter) {
+        const genreMap: { [key: string]: string[] } = {
+          'pop': ['pop', 'dance'],
+          'rock': ['rock', 'alternative', 'indie', 'punk', 'metal'],
+          'hip-hop': ['hip', 'hop', 'rap'],
+          'r&b': ['r&b', 'soul'],
+          'electronic': ['electronic', 'edm', 'house', 'techno'],
+          'indie': ['indie', 'alternative'],
+          'jazz': ['jazz', 'blues'],
+          'country': ['country', 'folk'],
+          'latin': ['latin', 'reggaeton'],
+          'k-pop': ['k-pop', 'kpop', 'korean'],
+        };
+        const genreKeywords = selectedGenres
+          .slice(0, 2)
+          .flatMap((g) => {
+            const gl = String(g).toLowerCase();
+            return genreMap[gl] || [gl];
+          });
+        const byGenre = collected.filter((track: any) => {
+          const trackGenre = (track.primaryGenreName || '').toLowerCase();
+          return genreKeywords.some((keyword) => trackGenre.includes(keyword));
+        });
+        if (byGenre.length >= 10) filteredTracks = byGenre;
+      }
+
+      const uniqueTracks = Array.from(
+        new Map(filteredTracks.map((track: any) => [track.trackId, track])).values(),
+      );
+
+      const candidates = uniqueTracks.slice(0, 60).map((t: any) => ({
+        title: t.trackName,
+        artist: t.artistName || 'Unknown Artist',
+        album: t.collectionName || t.trackName,
+        albumArt: t.artworkUrl100?.replace('100x100', '600x600') || 'https://via.placeholder.com/600x600/1a1a1a/9333ea?text=No+Art',
+        previewUrl: t.previewUrl,
+        spotifyUrl: t.trackViewUrl,
+      }));
+
+      return c.json({
+        results: candidates,
+        userColors: Array.isArray(colors) && colors.length > 0 ? colors : (primaryColor ? [primaryColor] : undefined),
+        extractedPalette: extractedPalette,
+      });
+    }
 
     // SMART APPROACH: 
     // 1. Search iTunes for up to 100 tracks matching lyrics
@@ -1116,42 +1469,70 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
     console.log('🔍 Step 1: Searching iTunes for lyrics matches...\n');
     
     try {
-      // Build search term
-      let searchTerm = lyrics;
-      if (genre && genre !== 'all') {
-        searchTerm = `${lyrics} ${genre}`;
-      }
-      
+      const keywordMultiplier = 2;
+      const maxTracksToCollect = 200;
+      const clampLimit = (limit: number) => Math.min(200, Math.max(1, Math.floor(limit)));
+
+      const buildStrategies = (baseLyrics: string) => {
+        const strategies: { term: string; limit: number }[] = [];
+        if (hasGenreFilter) {
+          for (const g of selectedGenres.slice(0, 2)) {
+            strategies.push({ term: `${baseLyrics} ${g}`, limit: clampLimit(50 * keywordMultiplier) });
+            strategies.push({ term: `${baseLyrics} song ${g}`, limit: clampLimit(30 * keywordMultiplier) });
+          }
+          strategies.push({ term: baseLyrics, limit: clampLimit(20 * keywordMultiplier) });
+        } else {
+          strategies.push({ term: baseLyrics, limit: clampLimit(50 * keywordMultiplier) });
+          strategies.push({ term: `${baseLyrics} song`, limit: clampLimit(30 * keywordMultiplier) });
+          strategies.push({ term: baseLyrics, limit: clampLimit(20 * keywordMultiplier) });
+        }
+        return strategies;
+      };
+
+      const searchTerm = hasGenreFilter ? `${lyrics} ${selectedGenres[0]}` : lyrics;
       console.log(`📝 Search term: "${searchTerm}"\n`);
 
-      // Try multiple search strategies to get up to 100 tracks
-      const searchStrategies = [
-        { term: searchTerm, limit: 50 },
-        { term: `${lyrics} song`, limit: 30 },
-        { term: lyrics, limit: 20 },
-      ];
+      const searchStrategies = buildStrategies(lyrics);
 
-      const allTracks: any[] = [];
+    const allTracks: any[] = [];
 
-      for (const strategy of searchStrategies) {
+    // Helper to run search strategies
+    const runSearch = async (strategies: any[]) => {
+      for (const strategy of strategies) {
         console.log(`  🔎 Trying: "${strategy.term}" (limit: ${strategy.limit})`);
         
-        const response = await fetch(
-          `https://itunes.apple.com/search?term=${encodeURIComponent(strategy.term)}&media=music&entity=song&limit=${strategy.limit}`
-        );
+        try {
+          const response = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(strategy.term)}&media=music&entity=song&limit=${strategy.limit}`
+          );
 
-        if (response.ok) {
-          const data = await response.json();
-          if (data.results && data.results.length > 0) {
-            console.log(`  ✅ Found ${data.results.length} tracks`);
-            allTracks.push(...data.results);
-          } else {
-            console.log(`  ⏭️  No results`);
+          if (response.ok) {
+            const data = await response.json();
+            if (data.results && data.results.length > 0) {
+              console.log(`  ✅ Found ${data.results.length} tracks`);
+              allTracks.push(...data.results);
+            } else {
+              console.log(`  ⏭️  No results`);
+            }
           }
+        } catch (e) {
+          console.log(`  ❌ Search failed:`, e.message);
         }
         
-        if (allTracks.length >= 100) break;
+        if (allTracks.length >= maxTracksToCollect) break;
       }
+    };
+
+    await runSearch(searchStrategies);
+
+    // RETRY STRATEGY: If no results, try simplified query (first 4 words)
+    if (allTracks.length === 0 && lyrics.split(' ').length > 2) {
+      console.log('⚠️ No results found. Retrying with simplified query...');
+      const simplifiedTerm = lyrics.split(' ').slice(0, 4).join(' ');
+      console.log(`  🔄 Retrying with: "${simplifiedTerm}"`);
+      
+      await runSearch(buildStrategies(simplifiedTerm));
+    }
 
       console.log(`\n📦 Total tracks collected: ${allTracks.length}`);
 
@@ -1159,9 +1540,7 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
         // Filter by genre if specified
         let filteredTracks = allTracks;
         
-        if (genre && genre !== 'all') {
-          const genreLower = genre.toLowerCase();
-          
+        if (hasGenreFilter) {
           const genreMap: { [key: string]: string[] } = {
             'pop': ['pop', 'dance'],
             'rock': ['rock', 'alternative', 'indie', 'punk', 'metal'],
@@ -1174,8 +1553,12 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
             'latin': ['latin', 'reggaeton'],
             'k-pop': ['k-pop', 'kpop', 'korean'],
           };
-          
-          const genreKeywords = genreMap[genreLower] || [genreLower];
+          const genreKeywords = selectedGenres
+            .slice(0, 2)
+            .flatMap((g) => {
+              const gl = String(g).toLowerCase();
+              return genreMap[gl] || [gl];
+            });
           
           filteredTracks = allTracks.filter((track: any) => {
             const trackGenre = (track.primaryGenreName || '').toLowerCase();
@@ -1204,7 +1587,8 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
         // Calculate color similarity for each track by analyzing actual images
         const tracksWithColorScore: any[] = [];
         let processedCount = 0;
-        const maxToProcess = Math.min(50, uniqueTracks.length); // Limit to 50 for performance
+        // INCREASED LIMIT: Process up to 100 tracks for better accuracy
+        const maxToProcess = Math.min(100, uniqueTracks.length);
 
         for (const track of uniqueTracks.slice(0, maxToProcess)) {
           processedCount++;
@@ -1300,9 +1684,9 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
               return formatTrackResult(track, index);
             });
           } else {
-            console.log(`⚠️  No decent matches found. Returning top 3 best efforts...`);
-            // Last resort: top 3 tracks
-            results = tracksWithColorScore.slice(0, 3).map((track: any, index: number) => {
+            console.log(`⚠️  No decent matches found. Returning top 10 best efforts...`);
+            // Last resort: top 10 tracks (users want results!)
+            results = tracksWithColorScore.slice(0, 10).map((track: any, index: number) => {
               return formatTrackResult(track, index);
             });
           }
@@ -1439,7 +1823,7 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
         for (const item of data.results) {
           const albumArt = item.artworkUrl100?.replace('100x100bb', '600x600bb') || item.artworkUrl100;
           if (!albumArt) continue;
-          const key = `${(item.artistName || '').toLowerCase()}-${(item.collectionName || '').toLowerCase()}`;
+          const key = `${String(item.artistName || '').trim().toLowerCase()}-${String(item.collectionName || '').trim().toLowerCase()}`;
           if (seenAlbumKeys.has(key)) continue;
           seenAlbumKeys.add(key);
           colorCandidates.push({
@@ -1464,7 +1848,8 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
       
       const crossResults: any[] = [];
       let processed = 0;
-      for (const cand of colorCandidates.slice(0, 80)) {
+      // INCREASED LIMIT: Process up to 100 color candidates for better results
+      for (const cand of colorCandidates.slice(0, 100)) {
         processed++;
         try {
           const dom = await extractDominantColor(cand.albumArt);
@@ -1483,15 +1868,16 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
           const artist = norm(cand.artist);
           let keywordScore = 0;
           if (q.length > 0) {
-            if (title === q) keywordScore += 100;
-            else if (wordBoundaryRegex.test(title)) keywordScore += 90;
-            else if (title.includes(q)) keywordScore += 80;
-            if (artist === q) keywordScore += 30;
+            if (title === q) keywordScore += 60;
+            else if (wordBoundaryRegex.test(title)) keywordScore += 50;
+            else if (title.includes(q)) keywordScore += 40;
+            if (artist === q) keywordScore += 25;
             else if (artist.includes(q)) keywordScore += 15;
-            if (album === q) keywordScore += 20;
+            if (album === q) keywordScore += 15;
             else if (album.includes(q)) keywordScore += 10;
           }
           
+          keywordScore = Math.min(100, keywordScore);
           const totalScore = (colorSimilarity * 0.85) + (keywordScore * 0.15);
           
           crossResults.push({
@@ -1530,6 +1916,24 @@ app.post("/make-server-5d9f9329/dual-match", async (c) => {
       
       const merged = Array.from(combinedMap.values()).sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
       results = merged.slice(0, 10);
+      
+      // FINAL SAFEGUARD: If still no results, return raw color candidates
+      if (results.length === 0 && colorCandidates.length > 0) {
+        console.log('⚠️ ABSOLUTELY NO MATCHES. Returning raw color candidates as last resort.');
+        results = colorCandidates.slice(0, 10).map((cand, idx) => ({
+          title: cand.title,
+          artist: cand.artist,
+          album: cand.album,
+          albumArt: cand.albumArt,
+          previewUrl: cand.previewUrl,
+          spotifyUrl: cand.spotifyUrl,
+          matchScore: 30, // Low score but better than nothing
+          colorScore: 90, // It came from color search
+          lyricMatch: false,
+          colorMatch: true,
+          dominantColor: null
+        }));
+      }
     } catch (error) {
       console.log(`⚠️ Cross-collection failed:`, (error as any).message);
     }
